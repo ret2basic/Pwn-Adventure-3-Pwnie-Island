@@ -1,0 +1,3 @@
+scapy>=2.5
+z3-solver>=4.12
+capstone>=5.0
