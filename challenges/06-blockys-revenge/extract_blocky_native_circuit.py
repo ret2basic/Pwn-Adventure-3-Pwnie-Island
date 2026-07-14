@@ -66,6 +66,13 @@ INPUT_COUNT = 32
 OUTPUT_BASE = 36
 OUTPUT_COUNT = 174
 OBJECT_SIZE = 212
+FINAL_OUTPUT_VTABLE_SLOT = 0x18
+FINAL_OUTPUT_INDEX_METHOD = 0x7D4B90
+FINAL_OUTPUT_INDEX = 0
+
+
+def packed_bool_bytes(bit_count: int) -> int:
+    return (bit_count + 7) // 8
 
 REG_FULL = {
     X86_REG_EAX: "eax",
@@ -849,9 +856,51 @@ def disassemble(pe: PEImage, start: int, end: int) -> list[Instruction]:
     return instructions
 
 
-def parse_trace_bits(output_hex: str, node_count: int) -> tuple[int, ...]:
-    data = bytes.fromhex(output_hex)
-    return tuple((data[index // 8] >> (index % 8)) & 1 for index in range(node_count))
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_trace_bits(
+    output_hex: str,
+    node_count: int,
+    *,
+    expected_node_count: int = OUTPUT_COUNT,
+) -> tuple[int, ...]:
+    """Decode one packed circuit sample, rejecting partial or oversized rows.
+
+    Validation is evidence, so silently comparing ``min(model, trace)`` bits is
+    not acceptable: a 173-bit row must never be reported as a 174-output match.
+    The protocol rounds 174 meaningful bits up to 22 bytes; the two padding bits
+    in the last byte must remain clear.
+    """
+
+    if node_count != expected_node_count:
+        raise ValueError(
+            f"trace node_count={node_count} does not match expected {expected_node_count}"
+        )
+    try:
+        data = bytes.fromhex(output_hex)
+    except ValueError as exc:
+        raise ValueError("trace output is not valid hexadecimal") from exc
+    expected_bytes = packed_bool_bytes(expected_node_count)
+    if len(data) != expected_bytes:
+        raise ValueError(
+            f"trace packed output has {len(data)} bytes; expected {expected_bytes} "
+            f"for {expected_node_count} meaningful bits"
+        )
+    padding_bits = expected_bytes * 8 - expected_node_count
+    if padding_bits and data[-1] >> (8 - padding_bits):
+        raise ValueError(
+            f"trace packed output sets one of {padding_bits} unused high padding bit(s)"
+        )
+    return tuple(
+        (data[index // 8] >> (index % 8)) & 1
+        for index in range(expected_node_count)
+    )
 
 
 def load_trace_samples(paths: list[Path], *, stage: str, max_samples: int | None = None) -> list[tuple[int, tuple[int, ...]]]:
@@ -886,13 +935,19 @@ def validate_outputs(
     outputs: list[int],
     samples: list[tuple[int, tuple[int, ...]]],
 ) -> dict[str, object]:
+    if len(outputs) != OUTPUT_COUNT:
+        raise ValueError(f"model has {len(outputs)} outputs; expected {OUTPUT_COUNT}")
     mismatches: list[dict[str, object]] = []
     checked = 0
     for state, expected_bits in samples:
+        if len(expected_bits) != len(outputs):
+            raise ValueError(
+                f"trace state=0x{state:08x} has {len(expected_bits)} bits; "
+                f"model has {len(outputs)} outputs"
+            )
         checked += 1
         cache: dict[int, bool] = {}
-        limit = min(len(outputs), len(expected_bits))
-        for index in range(limit):
+        for index in range(len(outputs)):
             actual = 1 if arena.eval_expr(outputs[index], state, cache) else 0
             expected = int(expected_bits[index])
             if actual != expected:
@@ -907,15 +962,27 @@ def validate_outputs(
                 if len(mismatches) >= 20:
                     return {
                         "checked_samples": checked,
-                        "checked_outputs_per_sample": limit,
+                        "checked_outputs_per_sample": len(outputs),
+                        "sample_shape": validation_sample_shape(len(samples), len(outputs)),
                         "mismatch_count": len(mismatches),
                         "first_mismatches": mismatches,
                     }
     return {
         "checked_samples": checked,
         "checked_outputs_per_sample": len(outputs),
+        "sample_shape": validation_sample_shape(len(samples), len(outputs)),
         "mismatch_count": len(mismatches),
         "first_mismatches": mismatches,
+    }
+
+
+def validation_sample_shape(sample_count: int, meaningful_bits: int) -> dict[str, int]:
+    packed_bytes = packed_bool_bytes(meaningful_bits)
+    return {
+        "sample_count": sample_count,
+        "meaningful_bits_per_sample": meaningful_bits,
+        "packed_bytes_per_sample": packed_bytes,
+        "padding_bits_per_sample": packed_bytes * 8 - meaningful_bits,
     }
 
 
@@ -933,17 +1000,38 @@ def write_json(
     arena: ExprArena,
     outputs: list[int],
     validation: dict[str, object] | None,
+    target_output: int,
+    validation_paths: list[Path],
+    extractor: Path,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "source": {
             "exe": str(exe),
+            "exe_sha256": sha256_file(exe),
             "eval_start": f"0x{start:x}",
             "eval_end": f"0x{end:x}",
             "input_base": INPUT_BASE,
             "input_count": INPUT_COUNT,
             "output_base": OUTPUT_BASE,
             "output_count": OUTPUT_COUNT,
+        },
+        "provenance": {
+            "extractor": {
+                "path": str(extractor),
+                "sha256": sha256_file(extractor),
+            },
+            "validation_traces": [
+                {"path": str(trace_path), "sha256": sha256_file(trace_path)}
+                for trace_path in validation_paths
+            ],
+            "target_output": target_output,
+            "final_output_index_static_basis": {
+                "vtable_slot": f"0x{FINAL_OUTPUT_VTABLE_SLOT:x}",
+                "method_va": f"0x{FINAL_OUTPUT_INDEX_METHOD:x}",
+                "method_behavior": f"returns constant {FINAL_OUTPUT_INDEX}",
+                "final_output_index": FINAL_OUTPUT_INDEX,
+            },
         },
         "node_count": len(arena.nodes),
         "outputs": [
@@ -1064,6 +1152,10 @@ def write_z3_script(path: Path, *, arena: ExprArena, outputs: list[int], target_
         "    print('bytes_le=' + state.to_bytes(4, 'little').hex())",
         "    print('bits_lsb_first=' + ''.join('1' if bit else '0' for bit in bits))",
         "    print(f'replay 0x{state:08x}')",
+        "    s.add(Or([bit != BoolVal(value) for bit, value in zip(i, bits)]))",
+        "    second_result = s.check()",
+        "    print(f'second={second_result}')",
+        "    print('unique=' + ('true' if second_result == unsat else 'false'))",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1160,6 +1252,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-visits", type=int, default=100)
     args = parser.parse_args(argv)
 
+    if not (0 <= args.target_output < OUTPUT_COUNT):
+        parser.error(f"--target-output must be in 0..{OUTPUT_COUNT - 1}")
+
     arena, outputs, instructions, _ = build_model(args)
     unknown_outputs = [
         index for index, expr in enumerate(outputs) if arena.nodes[expr]["op"] == "unknown"
@@ -1219,6 +1314,9 @@ def main(argv: list[str] | None = None) -> int:
             arena=arena,
             outputs=outputs,
             validation=validation,
+            target_output=args.target_output,
+            validation_paths=args.validate_trace,
+            extractor=Path(__file__),
         )
         print(f"wrote_json={args.json_out}")
     if args.z3_out:

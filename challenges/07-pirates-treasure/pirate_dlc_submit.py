@@ -5,6 +5,10 @@ This is a diagnostic helper, not the preferred article path. The normal solve
 is still to enter the generated key in the pirate ship chest UI. This script is
 useful when we already have a fresh gameplay session token and want a minimal
 protocol-level check that the server accepts the key.
+
+LiveLogger redacts session tokens by default. Obtain a token only from a private
+diagnostic capture that was started with the explicit ``--show-session-token``
+opt-in. Treat that capture and the token as credentials; do not publish them.
 """
 
 from __future__ import annotations
@@ -26,7 +30,10 @@ from live_gameplay_logger import DEFAULT_GAME_PORT, DEFAULT_SERVER_IP, HumanForm
 from pirate_dlc_keygen import generate_key, verify_key
 
 
-SESSION_RE = re.compile(r"C->S session character=(?P<character>\d+) token=(?P<token>[0-9A-Za-z]+)")
+SESSION_RE = re.compile(
+    r"C->S session character=(?P<character>\d+) "
+    r"(?:token_len=\d+ )?token=(?P<token>[0-9A-Za-z]+)"
+)
 
 
 def pack_string(text: str) -> bytes:
@@ -52,11 +59,22 @@ def submit_packet(key: str, include_command_end: bool = True) -> bytes:
 
 def latest_session_from_log(path: Path) -> tuple[int, str]:
     last: tuple[int, str] | None = None
+    saw_redacted = False
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "C->S session" in line and "token=<redacted>" in line:
+            last = None
+            saw_redacted = True
+            continue
         match = SESSION_RE.search(line)
         if match:
             last = (int(match.group("character")), match.group("token"))
+            saw_redacted = False
     if last is None:
+        if saw_redacted:
+            raise SystemExit(
+                f"session tokens are redacted in {path}; rerun LiveLogger with the explicit "
+                "--show-session-token diagnostic opt-in and keep that log private"
+            )
         raise SystemExit(f"no LiveLogger session token line found in {path}")
     return last
 
@@ -110,8 +128,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--server-ip", default=DEFAULT_SERVER_IP)
     parser.add_argument("--game-port", type=int, default=DEFAULT_GAME_PORT)
     parser.add_argument("--character-id", type=int, help="PA3 character id from the LiveLogger session line")
-    parser.add_argument("--token", help="fresh PA3 gameplay session token from LiveLogger")
-    parser.add_argument("--from-log", type=Path, help="read the latest C->S session token from a LiveLogger log")
+    parser.add_argument(
+        "--token",
+        help="fresh PA3 gameplay session token obtained from an explicit LiveLogger --show-session-token diagnostic capture",
+    )
+    parser.add_argument(
+        "--from-log",
+        type=Path,
+        help="read the latest token from a private LiveLogger log captured with --show-session-token",
+    )
     parser.add_argument("--key", help="DLC key to submit. Defaults to a freshly generated valid key.")
     parser.add_argument("--allow-invalid", action="store_true", help="submit even if the local verifier rejects the key")
     parser.add_argument("--no-command-end", action="store_true", help="do not append the C->S command-loop end marker")
@@ -119,6 +144,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--initial-read-seconds", type=float, default=1.0)
     parser.add_argument("--post-submit-seconds", type=float, default=6.0)
     parser.add_argument("--log-file", type=Path)
+    parser.add_argument(
+        "--show-session-packet",
+        action="store_true",
+        help="UNSAFE: print the raw session packet, which contains the session token",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print packet hex without opening a network connection")
     return parser.parse_args()
 
@@ -141,10 +171,17 @@ def main() -> int:
     submit = submit_packet(key, include_command_end=not args.no_command_end)
 
     with Sink(args.log_file) as sink:
+        sink.write(
+            "[submit] WARNING: the gameplay session token is a credential; "
+            "use only a private LiveLogger --show-session-token capture and do not publish it"
+        )
         sink.write(f"[submit] key={key}")
         sink.write(f"[submit] local_verify={'valid' if key_ok else 'invalid'}")
         sink.write(f"[submit] character={character_id} token_len={len(token)}")
-        sink.write(f"[submit] session_packet_hex={sess.hex()}")
+        if args.show_session_packet:
+            sink.write(f"[submit] session_packet_hex={sess.hex()} UNSAFE_CONTAINS_TOKEN")
+        else:
+            sink.write("[submit] session_packet_hex=<redacted>")
         sink.write(f"[submit] submit_packet_hex={submit.hex()}")
         if args.dry_run:
             sink.write("[submit] dry-run: no network connection opened")

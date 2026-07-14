@@ -31,13 +31,16 @@ DEFAULT_STAGE = "FinalStage"
 JAI_REFERENCE_OPEN_STATE = 0x698FABFA
 DEFAULT_MAX_ONLINE_BRUTE_STATES = 1_000_000
 KNOWN_STAGE_NAMES = {"Stage1", "Stage2", "Stage3", "Stage4", "FinalStage"}
-SUCCESS_KEYWORDS = (
-    "Blocky",
-    "Blocky's Revenge",
-    "FlagOfTheBlock",
-    "Flag of the Block",
-    "Flag of The Block",
-)
+BLOCKY_QUEST_NAMES = {"Blocky", "Blocky's Revenge"}
+BLOCKY_CHEST_NAME = "BlockyChest"
+BLOCKY_FLAG_ITEM = "FlagOfTheBlock"
+EVIDENCE_SIGNAL_KINDS = {
+    "candidate_echo",
+    "quest_progress",
+    "quest_completed",
+    "chest_opened",
+    "flag_awarded",
+}
 
 
 class Incomplete(Exception):
@@ -71,6 +74,17 @@ def parse_string(data: bytes | bytearray, off: int, *, max_len: int = 4096) -> t
 
 def packed_bool_bytes(bit_count: int) -> int:
     return (bit_count + 7) // 8
+
+
+def is_blocky_quest(name: str) -> bool:
+    normalized = name.strip().casefold()
+    return normalized in {quest.casefold() for quest in BLOCKY_QUEST_NAMES}
+
+
+def is_blocky_completion_display(title: str, message: str) -> bool:
+    return title.strip().casefold() in {"quest complete", "quest completed"} and is_blocky_quest(
+        message
+    )
 
 
 def parse_int(text: str, *, max_value: int = 0xFFFFFFFF) -> int:
@@ -334,7 +348,8 @@ class SharedState:
         self.trace_sends = trace_sends
         self.trace_rx = trace_rx
         self.log_all_circuits = log_all_circuits
-        self.live_parse = live_parse
+        self.c2s_parse_enabled = live_parse
+        self.s2c_parse_enabled = live_parse
         self.raw_trace = raw_trace
         self.proxy_stop = threading.Event()
         self.brute_stop = threading.Event()
@@ -354,9 +369,12 @@ class SharedState:
         self.recent_server_seen = deque(maxlen=recent_rx_limit)
         self.wrong_outputs: set[bytes] = set()
         self.success_reason: str | None = None
+        self.success_tx_seq: int | None = None
+        self.evidence_signals = deque(maxlen=512)
         self.inject_seq = 0
         self.last_injected_tx: tuple[int, str, int, bytes, int, int] | None = None
         self.recent_tx = deque(maxlen=recent_tx_limit)
+        self.tx_status: dict[int, str] = {}
         self.recent_rx = deque(maxlen=recent_rx_limit)
         self.pending_injections: deque[PendingInjection] = deque()
         self.lazy_byte_queue: LazyByteQueue | None = None
@@ -492,7 +510,21 @@ class SharedState:
             self.brute_status.last_state = state
             return self.brute_status.attempts
 
-    def record_injected_tx(self, stage: str, value: int, payload: bytes) -> int:
+    def _append_recent_tx_locked(
+        self,
+        tx: tuple[int, str, int, bytes, int, int],
+        *,
+        status: str,
+    ) -> None:
+        if self.recent_tx.maxlen and len(self.recent_tx) == self.recent_tx.maxlen:
+            evicted_seq = self.recent_tx[0][0]
+            self.tx_status.pop(evicted_seq, None)
+        self.recent_tx.append(tx)
+        self.tx_status[tx[0]] = status
+
+    def begin_injected_tx(self, stage: str, value: int, payload: bytes) -> int:
+        """Publish a pending TX before bytes can trigger an immediate S->C reply."""
+
         with self.lock:
             self.inject_seq += 1
             seq = self.inject_seq
@@ -504,8 +536,30 @@ class SharedState:
                 time.time_ns(),
                 time.monotonic_ns(),
             )
-            self.recent_tx.append(self.last_injected_tx)
+            self._append_recent_tx_locked(self.last_injected_tx, status="pending")
             return seq
+
+    def finish_injected_tx(self, seq: int, status: str) -> None:
+        if status not in {"sent", "failed"}:
+            raise ValueError(f"invalid injected TX status {status!r}")
+        with self.lock:
+            previous = self.tx_status.get(seq)
+            if previous is None:
+                return
+            if previous != "pending":
+                raise RuntimeError(f"TX #{seq} is already {previous}")
+            self.tx_status[seq] = status
+
+    def injected_tx_status(self, seq: int) -> str | None:
+        with self.lock:
+            return self.tx_status.get(seq)
+
+    def record_injected_tx(self, stage: str, value: int, payload: bytes) -> int:
+        """Record an injection whose send already completed successfully."""
+
+        seq = self.begin_injected_tx(stage, value, payload)
+        self.finish_injected_tx(seq, "sent")
+        return seq
 
     def record_injected_tx_batch(self, stage: str, items: list[tuple[int, bytes]]) -> tuple[int, int, int]:
         if not items:
@@ -520,7 +574,7 @@ class SharedState:
             for offset, (value, payload) in enumerate(items):
                 seq = first_seq + offset
                 tx = (seq, stage, value, payload, wall_ns, mono_ns)
-                self.recent_tx.append(tx)
+                self._append_recent_tx_locked(tx, status="sent")
             self.inject_seq += len(items)
             last_seq = self.inject_seq
             self.last_injected_tx = (
@@ -717,12 +771,37 @@ class SharedState:
         with self.lock:
             return not self.brute_status.active or stage != DEFAULT_STAGE
 
+    def record_evidence_signal(self, kind: str, detail: str) -> bool:
+        """Record a typed observation; only terminal server events mark success."""
+
+        if kind not in EVIDENCE_SIGNAL_KINDS:
+            raise ValueError(f"unknown evidence signal kind {kind!r}")
+        with self.lock:
+            last_tx = self.last_injected_tx
+            last_tx_seq = last_tx[0] if last_tx is not None else None
+            self.evidence_signals.append((time.time_ns(), kind, detail, last_tx_seq))
+        terminal = kind in {"quest_completed", "flag_awarded"}
+        if self.trace is not None:
+            fields: dict[str, object] = {
+                "kind": kind,
+                "detail": detail,
+                "terminal": terminal,
+            }
+            if last_tx_seq is not None:
+                fields["last_tx_seq"] = last_tx_seq
+                fields["last_tx_status"] = self.injected_tx_status(last_tx_seq) or "unknown"
+            self.trace.meta("evidence_signal", **fields)
+        if terminal:
+            return self.mark_success(f"{kind}: {detail}")
+        return False
+
     def mark_success(self, reason: str) -> bool:
         with self.lock:
             if self.success_reason is not None:
                 return False
             self.success_reason = reason
             last_tx = self.last_injected_tx
+            self.success_tx_seq = last_tx[0] if last_tx is not None else None
             recent_tx = list(self.recent_tx)
             recent_rx = list(self.recent_rx)
         if self.trace is not None:
@@ -737,6 +816,7 @@ class SharedState:
                         "last_tx_wire": payload.hex(),
                         "last_tx_wall_ns": wall_ns,
                         "last_tx_mono_ns": mono_ns,
+                        "last_tx_status": self.injected_tx_status(seq) or "unknown",
                     }
                 )
             self.trace.meta("success", **fields)
@@ -970,6 +1050,10 @@ class CircuitScanner:
                 f"nodes={node_count} output={output.hex()}"
             )
         known = self.state.known_open_state
+        if stage == DEFAULT_STAGE and known is not None and value == known:
+            detail = f"server echoed candidate state 0x{known:08x}"
+            self.log.write(f"S->C evidence candidate_echo: {detail}")
+            self.state.record_evidence_signal("candidate_echo", detail)
         if (
             stage == DEFAULT_STAGE
             and known is not None
@@ -986,37 +1070,52 @@ class CircuitScanner:
         if len(self.buf) < length:
             raise Incomplete
         count = le32(self.buf, 2 + used)
-        self._maybe_success(f"add_item name={name!r} count={count}", name)
+        if name == BLOCKY_FLAG_ITEM and count >= 1:
+            self._record_evidence("flag_awarded", f"add_item name={name!r} count={count}")
         return length
 
     def _consume_picked_up(self) -> int:
         name, used = parse_string(self.buf, 2)
-        self._maybe_success(f"picked_up name={name!r}", name)
+        if name == BLOCKY_CHEST_NAME:
+            self._record_evidence("chest_opened", f"picked_up name={name!r}")
         return 2 + used
 
     def _consume_complete_quest(self) -> int:
         quest, used = parse_string(self.buf, 2)
-        self._maybe_success(f"complete_quest quest={quest!r}", quest)
+        if is_blocky_quest(quest):
+            self._record_evidence("quest_completed", f"complete_quest quest={quest!r}")
         return 2 + used
 
     def _consume_advance_quest(self) -> int:
         quest, used1 = parse_string(self.buf, 2)
         state, used2 = parse_string(self.buf, 2 + used1)
-        self._maybe_success(f"advance_quest quest={quest!r} state={state!r}", f"{quest} {state}")
+        if is_blocky_quest(quest):
+            self._record_evidence(
+                "quest_progress",
+                f"advance_quest quest={quest!r} state={state!r}",
+            )
         return 2 + used1 + used2
 
     def _consume_display(self) -> int:
         title, used1 = parse_string(self.buf, 2)
         message, used2 = parse_string(self.buf, 2 + used1)
-        self._maybe_success(f"display title={title!r} message={message!r}", f"{title} {message}")
+        if is_blocky_completion_display(title, message):
+            self._record_evidence(
+                "quest_completed",
+                f"display title={title!r} message={message!r}",
+            )
+        elif is_blocky_quest(title) or is_blocky_quest(message):
+            self._record_evidence(
+                "quest_progress",
+                f"display title={title!r} message={message!r}",
+            )
         return 2 + used1 + used2
 
-    def _maybe_success(self, log_text: str, searchable: str) -> None:
-        if any(keyword in searchable for keyword in SUCCESS_KEYWORDS):
-            self.log.write(f"S->C success signal: {log_text}")
-            if self.state.mark_success(log_text):
-                if self.state.stop_on_success_signal:
-                    self.log.write("auto-stop brute: success signal observed")
+    def _record_evidence(self, kind: str, detail: str) -> None:
+        self.log.write(f"S->C evidence {kind}: {detail}")
+        first_terminal = self.state.record_evidence_signal(kind, detail)
+        if first_terminal and self.state.stop_on_success_signal:
+            self.log.write(f"auto-stop brute: terminal {kind} signal observed")
 
 
 class C2SControlFilter:
@@ -1071,7 +1170,7 @@ class C2SControlFilter:
                 # This parser exists only to intercept chat commands. If it loses
                 # framing, preserve gameplay by falling back to transparent relay.
                 self.log.write(f"C->S control parser disabled; transparent relay fallback: {exc}")
-                self.state.live_parse = False
+                self.state.c2s_parse_enabled = False
                 out.extend(self.buf)
                 self.buf.clear()
                 return bytes(out)
@@ -1334,12 +1433,12 @@ def relay_c2s(
                 break
             if state.trace is not None and state.raw_trace:
                 state.trace.write("RAW_C2S", wire_hex=chunk.hex())
-            if state.live_parse:
+            if state.c2s_parse_enabled:
                 try:
                     chunk = control_filter.feed(chunk)
                 except Exception as exc:  # noqa: BLE001 - parser must not affect forwarding.
                     log.write(f"C->S control parser disabled after error: {exc}")
-                    state.live_parse = False
+                    state.c2s_parse_enabled = False
             if not chunk:
                 continue
             try:
@@ -1356,7 +1455,7 @@ def relay_c2s(
         log.write(f"C->S relay stopped: {exc}")
         stop_reason = f"C->S recv failed: {exc}"
     finally:
-        if state.live_parse and not state.proxy_stop.is_set():
+        if state.c2s_parse_enabled and not state.proxy_stop.is_set():
             leftover = control_filter.flush_remaining()
             if leftover:
                 try:
@@ -1382,12 +1481,12 @@ def relay_s2c(remote: socket.socket, client: socket.socket, state: SharedState, 
             client.sendall(chunk)
             if state.trace is not None and state.raw_trace:
                 state.trace.write("RAW_S2C", wire_hex=chunk.hex())
-            if state.live_parse:
+            if state.s2c_parse_enabled:
                 try:
                     scanner.feed(chunk)
                 except Exception as exc:  # noqa: BLE001 - parser must not affect forwarding.
                     log.write(f"S->C live parser disabled after error: {exc}")
-                    state.live_parse = False
+                    state.s2c_parse_enabled = False
     except OSError as exc:
         log.write(f"S->C relay stopped: {exc}")
         stop_reason = f"S->C relay failed: {exc}"
@@ -1399,10 +1498,14 @@ def relay_s2c(remote: socket.socket, client: socket.socket, state: SharedState, 
 
 def send_state(state: SharedState, log: Log, stage: str, value: int) -> bool:
     payload = stage_packet(stage, value)
+    seq = state.begin_injected_tx(stage, value, payload)
     if not state.send_to_server(payload):
+        state.finish_injected_tx(seq, "failed")
+        if state.trace is not None and state.trace_sends:
+            state.trace.write("TX_FAILED", seq=seq, stage=stage, state=value, wire_hex=payload.hex())
         log.write("inject failed: no active server connection")
         return False
-    seq = state.record_injected_tx(stage, value, payload)
+    state.finish_injected_tx(seq, "sent")
     if state.trace is not None and state.trace_sends:
         state.trace.write("TX_MANUAL", seq=seq, stage=stage, state=value, wire_hex=payload.hex())
     log.write(

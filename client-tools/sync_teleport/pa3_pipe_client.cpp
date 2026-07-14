@@ -18,7 +18,15 @@ void usage(const char *argv0) {
         "examples:\n"
         "  %s status\n"
         "  %s tp GoldenEgg3\n"
-        "  %s tp 24512 69682 2659\n",
+        "  %s tp 24512 69682 2659\n"
+        "  %s fly on\n"
+        "  %s fly speed 1200\n"
+        "  %s farm on\n"
+        "  %s farm move on\n",
+        argv0,
+        argv0,
+        argv0,
+        argv0,
         argv0,
         argv0,
         argv0,

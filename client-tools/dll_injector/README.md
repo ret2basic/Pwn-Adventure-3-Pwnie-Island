@@ -29,8 +29,9 @@ Expected output:
 build\pa3_injector.exe
 ```
 
-The script tries to find and call Visual Studio 2022 `vcvars32.bat`
-automatically if `cl.exe` is not already in `PATH`.
+If `cl.exe` is not already in `PATH`, the script first uses `vswhere.exe` to
+locate the latest Visual Studio installation with x86 C++ tools, then falls
+back to common Visual Studio 2022 paths.
 
 ## Use
 

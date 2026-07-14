@@ -27,6 +27,34 @@ from scapy.all import IP, TCP, Raw, rdpcap  # type: ignore
 
 
 PRINTABLE_RE = re.compile(rb"[ -~]{4,}")
+REDACTED_SESSION_BYTE = 0
+C2S_KNOWN_TAGS = {
+    b"\x00\x00",
+    b"#*",
+    b"#>",
+    b"#f",
+    b"#s",
+    b"$b",
+    b"*i",
+    b"01",
+    b"ee",
+    b"ft",
+    b"i=",
+    b"jp",
+    b"ky",
+    b"ma",
+    b"mk",
+    b"mv",
+    b"pp",
+    b"ps",
+    b"pv",
+    b"q=",
+    b"rn",
+    b"s=",
+    b"st",
+    b"tp",
+    b"xx",
+}
 
 
 @dataclass
@@ -75,6 +103,60 @@ def extract_strings(data: bytes) -> list[dict]:
     return result
 
 
+def session_token_span(data: bytes, direction: str) -> tuple[int, int] | None:
+    """Return the token byte range for a C->S session preamble, if present."""
+    if direction != "C->S" or len(data) < 6 or data[:2] in C2S_KNOWN_TAGS:
+        return None
+    token_length = struct.unpack_from("<H", data, 4)[0]
+    token_start = 6
+    token_end = token_start + token_length
+    if not (0 < token_length < 256):
+        return None
+    return token_start, token_end
+
+
+def flow_key(ip, tcp) -> tuple[str, int, str, int]:
+    return (ip.src, int(tcp.sport), ip.dst, int(tcp.dport))
+
+
+def find_session_token_ranges(
+    packets,
+    server_ip: str,
+) -> dict[tuple[str, int, str, int], list[tuple[int, int]]]:
+    """Find absolute TCP sequence ranges occupied by C->S session tokens."""
+    ranges: dict[tuple[str, int, str, int], list[tuple[int, int]]] = defaultdict(list)
+    for pkt in packets:
+        if IP not in pkt or TCP not in pkt or Raw not in pkt:
+            continue
+        ip = pkt[IP]
+        tcp = pkt[TCP]
+        if ip.dst != server_ip:
+            continue
+        data = bytes(pkt[Raw].load)
+        span = session_token_span(data, "C->S")
+        if span is None:
+            continue
+        token_start, token_end = span
+        sequence = int(tcp.seq)
+        ranges[flow_key(ip, tcp)].append((sequence + token_start, sequence + token_end))
+    return ranges
+
+
+def redact_sequence_ranges(data: bytes, sequence: int, ranges: list[tuple[int, int]]) -> bytes:
+    """Mask every byte whose absolute TCP sequence falls in a sensitive range."""
+    redacted = bytearray(data)
+    segment_end = sequence + len(data)
+    for token_start, token_end in ranges:
+        overlap_start = max(sequence, token_start)
+        overlap_end = min(segment_end, token_end)
+        if overlap_start >= overlap_end:
+            continue
+        local_start = overlap_start - sequence
+        local_end = overlap_end - sequence
+        redacted[local_start:local_end] = bytes([REDACTED_SESSION_BYTE]) * (local_end - local_start)
+    return bytes(redacted)
+
+
 def unpack_float_preview(data: bytes, start: int = 2, max_values: int = 5) -> list[float]:
     values = []
     end = min(len(data), start + max_values * 4)
@@ -87,6 +169,8 @@ def unpack_float_preview(data: bytes, start: int = 2, max_values: int = 5) -> li
 
 
 def guess_candidate(data: bytes, direction: str) -> str:
+    if session_token_span(data, direction) is not None:
+        return "game-session-token-candidate"
     if len(data) >= 2:
         tag = data[:2]
         if tag == b"mv":
@@ -105,8 +189,6 @@ def guess_candidate(data: bytes, direction: str) -> str:
             return "unknown-ee-candidate"
         if tag == b"\x00\x00" and len(data) == 2:
             return "short-zero-status-candidate"
-        if tag == b"\x01\x00" and len(data) >= 6:
-            return "game-session-token-candidate"
     if any(s["text"] for s in extract_strings(data)):
         return "string-bearing-payload"
     return "unknown"
@@ -125,8 +207,13 @@ def choose_game_port(records: Iterable[PayloadRecord], preferred_port: int | Non
     return byte_counts.most_common(1)[0][0]
 
 
-def load_payload_records(pcap_path: Path, server_ip: str) -> list[PayloadRecord]:
+def load_payload_records(
+    pcap_path: Path,
+    server_ip: str,
+    show_session_token: bool = False,
+) -> list[PayloadRecord]:
     packets = rdpcap(str(pcap_path))
+    token_ranges = {} if show_session_token else find_session_token_ranges(packets, server_ip)
     tmp_records = []
     for idx, pkt in enumerate(packets):
         if IP not in pkt or TCP not in pkt or Raw not in pkt:
@@ -138,7 +225,14 @@ def load_payload_records(pcap_path: Path, server_ip: str) -> list[PayloadRecord]
             continue
         direction = "S->C" if ip.src == server_ip else "C->S"
         stream = f"{ip.src}:{tcp.sport}->{ip.dst}:{tcp.dport}"
-        strings = extract_strings(data)
+        display_data = data
+        if not show_session_token and direction == "C->S":
+            display_data = redact_sequence_ranges(
+                data,
+                int(tcp.seq),
+                token_ranges.get(flow_key(ip, tcp), []),
+            )
+        strings = extract_strings(display_data)
         tmp_records.append(
             PayloadRecord(
                 packet_index=idx,
@@ -150,12 +244,12 @@ def load_payload_records(pcap_path: Path, server_ip: str) -> list[PayloadRecord]
                 dst=ip.dst,
                 dport=int(tcp.dport),
                 length=len(data),
-                first2_hex=data[:2].hex(),
-                first2_ascii=first2_ascii(data),
-                hex_preview=data[:64].hex(),
-                ascii_preview=printable_ascii(data[:96]),
+                first2_hex=display_data[:2].hex(),
+                first2_ascii=first2_ascii(display_data),
+                hex_preview=display_data[:64].hex(),
+                ascii_preview=printable_ascii(display_data[:96]),
                 strings=strings,
-                float_preview=unpack_float_preview(data) if len(data) >= 6 else [],
+                float_preview=unpack_float_preview(display_data) if len(display_data) >= 6 else [],
                 candidate=guess_candidate(data, direction),
             )
         )
@@ -397,9 +491,18 @@ def main() -> None:
     parser.add_argument("--game-port", type=int, default=None)
     parser.add_argument("--json-out", type=Path, required=True)
     parser.add_argument("--md-out", type=Path, required=True)
+    parser.add_argument(
+        "--show-session-token",
+        action="store_true",
+        help="UNSAFE: include the reusable gameplay session token in reports (default: redacted)",
+    )
     args = parser.parse_args()
 
-    all_records = load_payload_records(args.pcap, args.server_ip)
+    all_records = load_payload_records(
+        args.pcap,
+        args.server_ip,
+        show_session_token=args.show_session_token,
+    )
     game_port = choose_game_port(all_records, args.game_port)
     game_records = filter_game_records(all_records, args.server_ip, game_port)
 

@@ -1,0 +1,76 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python 3.10 tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Compile Python sources
+        run: python -m compileall -q challenges tools tests
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run cross-tool Bear smoke tests
+        run: python tests/smoke_bear_tools.py
+
+      - name: Run Pirate keygen self-test
+        run: python challenges/07-pirates-treasure/pirate_dlc_keygen.py --self-test
+
+      - name: Run checked-in Blocky solver
+        run: python challenges/06-blockys-revenge/generated/blocky-native-finalstage-o0-z3.py
+
+  windows-x86:
+    name: Windows x86 client build
+    runs-on: windows-2022
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sync teleport, Fly, and pipe client
+        working-directory: client-tools/sync_teleport
+        shell: cmd
+        run: build_msvc.bat
+
+      - name: Build DLL injector
+        working-directory: client-tools/dll_injector
+        shell: cmd
+        run: build_msvc.bat
+
+      - name: Record SHA-256
+        shell: pwsh
+        run: |
+          Get-FileHash client-tools/sync_teleport/build/sync_teleport_hook.dll -Algorithm SHA256
+          Get-FileHash client-tools/sync_teleport/build/pa3_pipe_client.exe -Algorithm SHA256
+          Get-FileHash client-tools/dll_injector/build/pa3_injector.exe -Algorithm SHA256
+
+      - name: Upload x86 workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pa3-windows-x86-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            client-tools/sync_teleport/build/sync_teleport_hook.dll
+            client-tools/sync_teleport/build/pa3_pipe_client.exe
+            client-tools/dll_injector/build/pa3_injector.exe

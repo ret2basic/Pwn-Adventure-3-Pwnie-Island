@@ -1,182 +1,284 @@
 # Pwn Adventure 3 Solve Tooling
 
-This repository contains the source tools used for the Pwn Adventure 3 solve
-workflow.  It intentionally excludes walkthroughs, articles, run notes, packet
-captures, logs, raw mirrored writeups, and compiled build artifacts.
+Source-first tooling for a retrospective of the 2015 Pwn Adventure 3 / Pwnie
+Island CTF. The repository covers:
 
-The layout follows the research order: first protocol work, then binary
-reverse engineering, then per-challenge tools.
+1. gameplay-network protocol reversing;
+2. IDA and UE4 binary/asset reversing;
+3. reproducible tooling for all seven CTF challenges;
+4. the shared client hook used for Egg and for post-game Fly/visible-input
+   research.
 
-## Layout
+The repository intentionally contains source, tests, build scripts, small
+generated models, and concise reproduction notes. It does not contain the game,
+credentials, raw captures, private logs, IDA databases, mirrored articles, or
+compiled binaries in Git history.
+
+## Quick map
+
+| Area | Entry point | What is included |
+| --- | --- | --- |
+| Network protocol | [`tools/01-network-protocol/`](tools/01-network-protocol/) | Packet triage, controlled-capture stream parser, read-only LiveLogger |
+| Binary reversing | [`tools/02-binary-reversing/`](tools/02-binary-reversing/) | Read-only IDAPython probe, pak/uasset helpers |
+| Windows client | [`client-tools/`](client-tools/) | x86 injected DLL source, pipe client, injector, build scripts |
+| Tests/CI | [`tests/`](tests/) and [workflow](.github/workflows/tests.yml) | Python regressions, cross-tool smoke tests, Windows x86 artifact build |
+
+### Seven challenges
+
+| # | Challenge | Public tooling | Important evidence boundary |
+| --- | --- | --- | --- |
+| 1 | [Until the Cows Come Home](challenges/01-until-the-cows-come-home/) | Version-checked `GameLogic.dll` patcher | Patched bytes are not the same as a saved entry/quest/flag chain |
+| 2 | [Overachiever](challenges/02-overachiever/) | Ten-achievement checklist; no dedicated exploit primitive | Achievement toast is not the flag reward item |
+| 3 | [Unbearable Revenge](challenges/03-unbearable-revenge/) | Narrow `mv.xyz` proxy, coordinate analyzers, planner, run-note writer | Rewrite/quest/chest/reward stages remain separate |
+| 4 | [Egg Hunter](challenges/04-egg-hunter/) | Client sync-teleport hook plus legacy diagnostic proxy | Historical proxy-assisted flag proof is not a DLL-only end-to-end proof |
+| 5 | [Fire and Ice](challenges/05-fire-and-ice/) | Float-to-int overflow health analyzer and telemetry | Overflow, death, quest, chest use, and flag are separate predicates |
+| 6 | [Blocky's Revenge](challenges/06-blockys-revenge/) | Proxy, native symbolic extractor, generated evaluator, unique Z3 solve | Candidate echo is not completion; model/selector/runtime claims stay distinct |
+| 7 | [Pirate's Treasure](challenges/07-pirates-treasure/) | Keygen, UI evidence watcher, analyzers, diagnostic submitter | Local key validity and protocol submit are not the saved UI reward proof |
+
+Overachiever has a real directory even though it has no exploit script. Its
+README documents why the absence is intentional rather than a missing file.
+
+## Recommended execution order
+
+The file numbering follows the challenge list, but the convenient gameplay
+order accounts for dependencies:
 
 ```text
-tools/
-  01-network-protocol/        protocol triage, parser, read-only LiveLogger
-  02-binary-reversing/        UE4 pak/uasset helpers used while reversing assets
-
-challenges/
-  01-until-the-cows-come-home/
-  03-unbearable-revenge/
-  04-egg-hunter/
-  05-fire-and-ice/
-  06-blockys-revenge/
-  07-pirates-treasure/
-
-client-tools/
-  sync_teleport/              32-bit client hook for local SetPosition teleports
-  dll_injector/               32-bit LoadLibraryA injector helper
+Protocol and IDA setup
+  -> Cow
+  -> Bear
+  -> Pirate
+  -> Egg
+  -> Fire and Ice
+  -> Blocky
+  -> Overachiever
+  -> post-game Fly / visible-input research
 ```
 
-There is no `02-overachiever` code directory because that challenge did not
-need a dedicated tool beyond normal gameplay setup.
-
-Runtime output belongs in ignored local directories such as `logs/`,
-`extracted/`, and `build/`.
+Pirate comes before Egg because the Ballmer Peak egg route uses
+`CowboyCoder` from the DLC chest. Overachiever comes last because
+`It is Quite Logical` requires reaching Blocky's final puzzle.
 
 ## Prerequisites
 
-Python tools:
+Python 3.10 or newer:
 
 ```bash
 python3 -m pip install -r requirements.txt
 ```
 
-External tools:
+Additional local tools:
 
-```text
-Wireshark/tshark  live packet capture for LiveLogger
-MSVC x86 toolchain build the Windows DLL/injector
-IDA/Ghidra/etc.   optional reverse-engineering verification
-```
+| Tool | Needed for |
+| --- | --- |
+| Wireshark/tshark | Live capture and LiveLogger |
+| IDA Pro or another disassembler | Manual binary verification |
+| MSVC x86 C++ toolchain | Client DLL, pipe client, and injector |
+| The legally obtained local PA3 game files | Binary patching, native extraction, gameplay |
 
-The game client is 32-bit, so the DLL and injector must be built with an x86
-compiler.
+The client is 32-bit. Build the DLL and injector for x86, not x64.
 
-## 01. Network Protocol
+## Network-protocol workflow
 
-Protocol triage from packet captures:
-
-```bash
-python3 tools/01-network-protocol/triage_gameplay_protocol.py capture.pcapng
-python3 tools/01-network-protocol/parse_controlled_captures.py capture.pcapng
-```
-
-Read-only LiveLogger:
+List interfaces:
 
 ```bash
 python3 tools/01-network-protocol/live_gameplay_logger.py --list-interfaces
-python3 tools/01-network-protocol/live_gameplay_logger.py \
-  --interface 10 \
-  --server-ip 149.62.44.202 \
-  --game-port 3002 \
-  --show-move-every 30 \
-  --show-spawn \
-  --log-file logs/session.log
 ```
 
-## 02. Binary Reversing
+Start with packet-level triage:
 
-UE4 asset helpers:
+```bash
+python3 tools/01-network-protocol/triage_gameplay_protocol.py \
+  --pcap capture.pcapng \
+  --server-ip <SERVER_IP> \
+  --json-out out/triage.json \
+  --md-out out/triage.md
+```
+
+Then parse one-action controlled captures as reconstructed TCP streams:
+
+```bash
+python3 tools/01-network-protocol/parse_controlled_captures.py \
+  captures/idle.pcapng captures/jump.pcapng \
+  --server-ip <SERVER_IP> \
+  --json-out out/controlled.json \
+  --md-out out/controlled.md
+```
+
+Finally use the read-only live instrument:
+
+```bash
+python3 tools/01-network-protocol/live_gameplay_logger.py \
+  --interface <INTERFACE> \
+  --server-ip <SERVER_IP> \
+  --game-port <GAME_PORT> \
+  --show-move-every 30 \
+  --show-spawn \
+  --log-file logs/<UNIQUE-RUN>.log
+```
+
+All protocol reporters redact gameplay session tokens by default, including
+token bytes that overlap fragmented or retransmitted TCP segments. The
+`--show-session-token` option is an explicit unsafe diagnostic opt-in for a
+private Pirate submitter test. Never publish the resulting capture or log.
+
+See the [protocol README](tools/01-network-protocol/README.md) for the exact
+difference between packet-level, parser-derived, and runtime evidence.
+
+## IDA and binary reversing
+
+The public read-only IDAPython probe provides health metadata, regex searches,
+function filters, and string xrefs:
+
+```python
+exec(
+    open(
+        r"<REPO>/tools/02-binary-reversing/ida_probe_readonly.py",
+        "r",
+        encoding="utf-8",
+    ).read()
+)
+```
+
+UE4 helpers:
 
 ```bash
 python3 tools/02-binary-reversing/extract_ue4_pak.py --help
 python3 tools/02-binary-reversing/inspect_ue4_uasset.py --help
 ```
 
-## 03. Until The Cows Come Home
+The game DLL/EXE/PDB, extracted assets, IDBs, and decompiler dumps remain local.
+See the [binary-reversing README](tools/02-binary-reversing/README.md).
 
-Fast-travel patch helper:
+## Windows client hook, Egg, and Fly
 
-```bash
-python3 challenges/01-until-the-cows-come-home/patch_cow_fast_travel.py --help
-```
-
-## 04. Unbearable Revenge
-
-Bear movement proxy and coordinate analyzers:
-
-```bash
-python3 challenges/03-unbearable-revenge/bear_mv_proxy.py --help
-python3 challenges/03-unbearable-revenge/extract_mv_positions.py logs/bear.log
-python3 challenges/03-unbearable-revenge/analyze_tree_scout.py logs/bear-tree-scout.log
-python3 challenges/03-unbearable-revenge/analyze_tree_throws.py logs/bear-tree-throws.log
-python3 challenges/03-unbearable-revenge/generate_bear_tree_candidates.py --help
-```
-
-## 05. Egg Hunter
-
-Client-side sync teleport source:
+The three built artifacts have different jobs:
 
 ```text
-client-tools/sync_teleport/
-client-tools/dll_injector/
+sync_teleport_hook.dll   injected Egg/Fly/visible-input implementation
+pa3_pipe_client.exe      named-pipe command client
+pa3_injector.exe         LoadLibrary-based injector
 ```
 
-Build both from a Windows x86 Native Tools prompt.  The sync hook supports
-in-game chat commands such as:
+There is no standalone `fly.exe`. Fly is a mode in the injected DLL.
+
+Build from an x86 MSVC environment:
+
+```bat
+cd client-tools\sync_teleport
+build_msvc.bat
+
+cd ..\dll_injector
+build_msvc.bat
+```
+
+The reviewed Fly implementation patches `Player::CanJump` while enabled,
+updates the ordinary movement fields from `Player::Tick`, and leaves input,
+physics, and client-to-server movement production in the original client:
 
 ```text
-!pa3 egg GoldenEgg1
-!pa3 egg BallmerPeakPoster
-!pa3 egg BallmerPeakEgg
-!pa3 tp X Y Z
+!pa3 fly status
+!pa3 fly on
+hold Space and move with W/A/S/D
+!pa3 fly off
 ```
 
-The historical server-side diagnostic proxy is kept here:
+It is flight-like infinite jump, not noclip or hover, and it is not an eighth
+flag. Read [the client-tool README](client-tools/sync_teleport/README.md) before
+building or injecting. It documents supported-object assumptions, status
+fields, restoration, named-pipe controls, Egg commands, Fly, and the
+experimental visible-input scheduler.
+
+Compiled DLL/EXE files are ignored. The Windows CI job rebuilds x86 binaries
+from the exact source commit and uploads them as short-lived workflow artifacts.
+Do not overwrite a historical gameplay-tested local DLL that is being preserved
+as evidence.
+
+## Challenge examples
+
+Cow status/patch/restore:
 
 ```bash
-python3 challenges/04-egg-hunter/sync_teleport_proxy.py --help
+python3 challenges/01-until-the-cows-come-home/patch_cow_fast_travel.py \
+  --check /path/to/GameLogic.dll
 ```
 
-## 06. Fire And Ice
-
-Magmarok health analyzer:
+Bear experiment plan:
 
 ```bash
-python3 challenges/05-fire-and-ice/analyze_magmarok_health.py logs/fire-and-ice.log
+python3 challenges/03-unbearable-revenge/plan_bear_experiment.py \
+  --slug bear-<RUN> --center <X> <Y> <Z> --interface <INTERFACE>
 ```
 
-The Egg Hunter `sync_teleport_proxy.py` also contains the Fire/Ice read-only
-boss telemetry mode used during testing.
-
-## 07. Blocky's Revenge
-
-Online circuit proxy, native circuit extractor, and final Z3 solver:
+Fire/Ice evidence analysis:
 
 ```bash
-python3 challenges/06-blockys-revenge/blocky_circuit_proxy.py --help
-python3 challenges/06-blockys-revenge/extract_blocky_native_circuit.py --help
+python3 challenges/05-fire-and-ice/analyze_magmarok_health.py \
+  logs/<RUN>-livelogger.log
+```
+
+Blocky offline solver:
+
+```bash
 python3 challenges/06-blockys-revenge/generated/blocky-native-finalstage-o0-z3.py
 ```
 
-The native extractor requires the local Windows shipping executable and uses
-Capstone to symbolically execute the final-stage circuit update function.  The
-generated Z3 script is kept so the final solution can be reproduced without
-checking in a multi-megabyte JSON model.
+Expected checked-in result includes `state=0x698fabfa`,
+`second=unsat`, and `unique=true`.
 
-## 08. Pirate's Treasure
-
-DLC key generator, protocol submitter, and log analyzers:
+Pirate self-test and key generation:
 
 ```bash
 python3 challenges/07-pirates-treasure/pirate_dlc_keygen.py --self-test
 python3 challenges/07-pirates-treasure/pirate_dlc_keygen.py --count 3
-python3 challenges/07-pirates-treasure/pirate_dlc_submit.py --help
-python3 challenges/07-pirates-treasure/pirate_dlc_wait_session.py --help
-python3 challenges/07-pirates-treasure/analyze_pirate_dlc_log.py logs/pirate.log
 ```
 
-## Repository Boundary
+Each challenge directory has a README with the observation, reasoning, tool
+map, minimal reproduction path, required private inputs, and evidence boundary.
 
-Do not commit:
+## Validation
+
+Run the same local checks as the Linux CI job:
+
+```bash
+python3 -m compileall -q challenges tools tests
+python3 -m unittest discover -s tests -v
+python3 tests/smoke_bear_tools.py
+python3 challenges/07-pirates-treasure/pirate_dlc_keygen.py --self-test
+python3 challenges/06-blockys-revenge/generated/blocky-native-finalstage-o0-z3.py
+git diff --check
+```
+
+The Windows CI job additionally builds:
 
 ```text
-logs, pcaps, raw captures
-compiled exe/dll/obj files
-raw external writeups or OCR output
-article/walkthrough/note drafts
-large generated JSON/TSV/asset extraction output
+client-tools/sync_teleport/build/sync_teleport_hook.dll
+client-tools/sync_teleport/build/pa3_pipe_client.exe
+client-tools/dll_injector/build/pa3_injector.exe
 ```
 
-The goal is a compact, reviewable source repository containing only the tools
-needed to reproduce the solve workflow.
+## Repository boundary
+
+Tracked:
+
+- readable source code and build scripts;
+- requirements and regression tests;
+- concise per-tool and per-challenge READMEs;
+- small generated Python evaluators/solvers needed for reproduction;
+- CI configuration.
+
+Not tracked:
+
+- game EXE/DLL/PDB/pak/uasset/umap files;
+- IDA databases, dumps, and decompiler exports;
+- session tokens, credentials, or token-bearing diagnostic logs;
+- pcap/pcapng, private logs, JSONL/TSV runtime traces;
+- compiled DLL/EXE/OBJ/PDB build output;
+- mirrored external articles/OCR;
+- local Article, Walkthrough, and run-note drafts;
+- large temporary generated models.
+
+External writeups may suggest a route. Concrete implementation and completion
+claims should be grounded in the local binary, protocol, source, log, and
+gameplay evidence appropriate to that claim.

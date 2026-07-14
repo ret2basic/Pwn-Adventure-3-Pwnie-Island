@@ -15,11 +15,20 @@ build/
 *.exp
 
 logs/
+notes/
+scratch/
 *.log
 *.pcap
 *.pcapng
 *.jsonl
 *.tsv
+*.dmp
+
+*.idb
+*.i64
+*.nam
+*.til
+*.bak
 
 extracted/
 *.uasset

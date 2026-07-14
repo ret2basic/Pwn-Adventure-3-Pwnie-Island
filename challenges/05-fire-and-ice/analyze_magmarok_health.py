@@ -7,6 +7,7 @@ import argparse
 import math
 import re
 import statistics
+import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,9 @@ SELF_HEAL_MIN_DELTA = 4_000
 FIRE_DAMAGE = 25
 FIRE_HEAL_SCALE = FIRE_DAMAGE * 4
 INT32_MAX = 2_147_483_647
+INT32_MIN = -2_147_483_648
+COMPLETION_WINDOW_SECONDS = 120.0
+COMPLETION_WINDOW_LINES = 10_000
 
 FLOAT = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 POS = rf"\(({FLOAT}), ({FLOAT}), ({FLOAT})\)"
@@ -100,14 +104,22 @@ def parse_log(path: Path) -> ParsedLog:
                 continue
 
             trigger = TRIGGER_RE.search(line)
-            if trigger and trigger.group(2) == "Heal":
+            if trigger and trigger.group(2) in {"Heal", "Dead"}:
                 actor_id = int(trigger.group(1))
                 markers_by_actor.setdefault(actor_id, []).append(
-                    MarkerEvent(line_no, t, actor_id, 'trigger "Heal"')
+                    MarkerEvent(line_no, t, actor_id, f'trigger "{trigger.group(2)}"')
                 )
                 continue
 
-            if 'quest "Lava" completed' in line or 'add item "FlagOfTheLava"' in line:
+            if any(
+                marker in line
+                for marker in (
+                    'quest "Lava" completed',
+                    'C->S use/interact target=5',
+                    'add item "FlagOfTheLava"',
+                    'picked up "LavaChest"',
+                )
+            ):
                 quest_events.append(QuestEvent(line_no, t, line.strip()))
 
     return ParsedLog(path, magmarok_spawns, health_by_actor, markers_by_actor, quest_events)
@@ -147,8 +159,40 @@ def fmt_time(t: float | None) -> str:
     return f"{t:.3f}s" if t is not None else "?"
 
 
+def float32(value: float) -> float:
+    """Round a Python float to IEEE-754 binary32."""
+
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def fire_heal_float32(health: int) -> float:
+    """Approximate the binary32 value consumed by ``cvttss2si`` in Magmarok::Damage."""
+
+    health_f = float32(max(0.0, float(health)))
+    ratio = float32(health_f / float32(float(MAX_HEALTH)))
+    cubic = float32(float32(ratio * ratio) * ratio)
+    return float32(float32(cubic * float32(float(FIRE_DAMAGE))) * float32(4.0))
+
+
+def cvttss2si(value: float) -> tuple[int, bool]:
+    """Model 32-bit SSE truncation, including the integer-indefinite result."""
+
+    if not math.isfinite(value) or value < INT32_MIN or value >= 2_147_483_648:
+        return INT32_MIN, True
+    return int(value), False
+
+
+def fire_heal_conversion(health: int) -> tuple[float, int, bool]:
+    expression = fire_heal_float32(health)
+    converted, overflow = cvttss2si(expression)
+    return expression, converted, overflow
+
+
 def fire_heal_amount(health: int) -> int:
-    return max(1, int(((max(0.0, float(health)) / MAX_HEALTH) ** 3) * FIRE_HEAL_SCALE))
+    """Return the actual int32 conversion result, not an unbounded Python estimate."""
+
+    _expression, converted, _overflow = fire_heal_conversion(health)
+    return converted
 
 
 def classify_delta(previous: int | None, current: int) -> str:
@@ -156,7 +200,7 @@ def classify_delta(previous: int | None, current: int) -> str:
         return "first"
     delta = current - previous
     if previous > 0 and current < 0:
-        return "signed-overflow/death"
+        return "conversion-overflow/death"
     if delta < 0:
         return "damage"
     if delta == SELF_HEAL_AMOUNT:
@@ -179,7 +223,7 @@ def interesting_health_events(events: list[HealthEvent]) -> Iterable[tuple[Healt
             index == 0
             or event.health <= PRE_SELF_HEAL_TARGET + 250
             or abs(delta) >= SELF_HEAL_MIN_DELTA
-            or label in {"fire-heal-candidate", "fire-heal-overmax", "visible-cap-repeat", "signed-overflow/death"}
+            or label in {"fire-heal-candidate", "fire-heal-overmax", "visible-cap-repeat", "conversion-overflow/death"}
         ):
             yield event, previous, delta, label
 
@@ -198,7 +242,7 @@ def summarize(parsed: ParsedLog, actor_id: int) -> str:
 
     self_heal_rows: list[tuple[HealthEvent, int, int]] = []
     overmax_fire_rows: list[tuple[HealthEvent, int, int, int]] = []
-    overflow_rows: list[tuple[HealthEvent, int, int]] = []
+    conversion_overflow_rows: list[tuple[HealthEvent, int, int]] = []
     for previous_event, event in zip(events, events[1:]):
         delta = event.health - previous_event.health
         label = classify_delta(previous_event.health, event.health)
@@ -206,8 +250,8 @@ def summarize(parsed: ParsedLog, actor_id: int) -> str:
             self_heal_rows.append((event, previous_event.health, delta))
         elif label == "fire-heal-overmax":
             overmax_fire_rows.append((event, previous_event.health, delta, fire_heal_amount(previous_event.health)))
-        elif label == "signed-overflow/death":
-            overflow_rows.append((event, previous_event.health, delta))
+        elif label == "conversion-overflow/death":
+            conversion_overflow_rows.append((event, previous_event.health, delta))
 
     lines: list[str] = []
     lines.append(f"log={parsed.path}")
@@ -235,8 +279,13 @@ def summarize(parsed: ParsedLog, actor_id: int) -> str:
         elif label == "fire-heal-candidate":
             short_by = max(0, PRE_SELF_HEAL_TARGET - event.health)
             extra = f" short_by={short_by}"
-        elif label == "signed-overflow/death":
-            extra = f" raw_unsigned={event.health & 0xFFFFFFFF}"
+        elif label == "conversion-overflow/death":
+            expression, converted, conversion_overflow = fire_heal_conversion(previous or 0)
+            extra = (
+                f" raw_unsigned={event.health & 0xFFFFFFFF} "
+                f"heal_float32={expression:.9g} cvttss2si={converted} "
+                f"conversion_overflow={str(conversion_overflow).lower()}"
+            )
         lines.append(
             f"  line={event.line_no:>5} t={fmt_time(event.t):>9} "
             f"{previous_text:>5} -> {event.health:>5} delta={delta:+5d} {label}{extra}"
@@ -249,12 +298,6 @@ def summarize(parsed: ParsedLog, actor_id: int) -> str:
         for marker in markers:
             lines.append(f"  line={marker.line_no:>5} t={fmt_time(marker.t):>9} {marker.text}")
 
-    if parsed.quest_events:
-        lines.append("")
-        lines.append("quest/completion markers:")
-        for marker in parsed.quest_events:
-            lines.append(f"  line={marker.line_no:>5} t={fmt_time(marker.t):>9} {marker.text}")
-
     lines.append("")
     if self_heal_rows:
         event, pre_self_heal, delta = self_heal_rows[0]
@@ -265,7 +308,7 @@ def summarize(parsed: ParsedLog, actor_id: int) -> str:
             f"pre={pre_self_heal} post={event.health} delta={delta:+d}"
         )
         if over_max > 0:
-            lines.append(f"verdict: success; self-heal crossed max by {over_max}")
+            lines.append(f"phase: overmax reached; self-heal crossed max by {over_max}")
         else:
             if small_positive:
                 median_tick = statistics.median(small_positive)
@@ -292,12 +335,71 @@ def summarize(parsed: ParsedLog, actor_id: int) -> str:
             f"updates={len(overmax_fire_rows)}"
         )
 
-    if overflow_rows:
-        event, previous, delta = overflow_rows[-1]
+    if conversion_overflow_rows:
+        event, previous, delta = conversion_overflow_rows[-1]
+        expression, converted, conversion_overflow = fire_heal_conversion(previous)
         lines.append(
-            f"overflow: line={event.line_no} pre={previous} post_signed={event.health} "
-            f"post_raw={event.health & 0xFFFFFFFF} int32_max={INT32_MAX}"
+            f"conversion-overflow: line={event.line_no} pre={previous} "
+            f"heal_float32={expression:.9g} cvttss2si={converted} "
+            f"conversion_overflow={str(conversion_overflow).lower()} "
+            f"post_signed={event.health} post_raw={event.health & 0xFFFFFFFF}"
         )
+
+    anchor = conversion_overflow_rows[-1][0] if conversion_overflow_rows else None
+    relevant_completion: list[QuestEvent] = []
+    if anchor is not None:
+        for marker in parsed.quest_events:
+            if marker.line_no < anchor.line_no or marker.line_no - anchor.line_no > COMPLETION_WINDOW_LINES:
+                continue
+            if anchor.t is not None and marker.t is not None:
+                if marker.t < anchor.t or marker.t - anchor.t > COMPLETION_WINDOW_SECONDS:
+                    continue
+            relevant_completion.append(marker)
+
+    relevant_actor_markers = []
+    for marker in markers:
+        if anchor is None or marker.line_no < anchor.line_no:
+            continue
+        if marker.line_no - anchor.line_no > COMPLETION_WINDOW_LINES:
+            continue
+        if anchor.t is not None and marker.t is not None:
+            if marker.t < anchor.t or marker.t - anchor.t > COMPLETION_WINDOW_SECONDS:
+                continue
+        relevant_actor_markers.append(marker)
+
+    overmax_reached = any(event.health > MAX_HEALTH for event in events)
+    conversion_overflow_observed = bool(conversion_overflow_rows)
+    boss_dead = any(marker.text == 'trigger "Dead"' for marker in relevant_actor_markers)
+    quest_completed = any('quest "Lava" completed' in marker.text for marker in relevant_completion)
+    chest_used = any('C->S use/interact target=5' in marker.text for marker in relevant_completion)
+    flag_awarded = any('add item "FlagOfTheLava"' in marker.text for marker in relevant_completion)
+    chest_picked = any('picked up "LavaChest"' in marker.text for marker in relevant_completion)
+    complete = all(
+        (
+            overmax_reached,
+            conversion_overflow_observed,
+            boss_dead,
+            quest_completed,
+            chest_used,
+            flag_awarded,
+        )
+    )
+
+    if relevant_completion:
+        lines.append("")
+        lines.append("correlated completion markers:")
+        for marker in relevant_completion:
+            lines.append(f"  line={marker.line_no:>5} t={fmt_time(marker.t):>9} {marker.text}")
+
+    lines.append("")
+    lines.append(f"overmax_reached={str(overmax_reached).lower()}")
+    lines.append(f"conversion_overflow_observed={str(conversion_overflow_observed).lower()}")
+    lines.append(f"boss_dead={str(boss_dead).lower()}")
+    lines.append(f"quest_completed={str(quest_completed).lower()}")
+    lines.append(f"chest_used={str(chest_used).lower()}")
+    lines.append(f"flag_awarded={str(flag_awarded).lower()}")
+    lines.append(f"chest_picked={str(chest_picked).lower()}")
+    lines.append(f"verdict={'complete' if complete else 'partial'}")
 
     return "\n".join(lines)
 

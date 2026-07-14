@@ -106,9 +106,87 @@ class ConnectionState:
     id: int
     client_ip: str
     client_port: int
+    stream_id: str
+    c2s_tcp: "TcpSequenceReassembler"
+    s2c_tcp: "TcpSequenceReassembler"
     c2s: "StreamParser"
     s2c: "StreamParser"
     formatter: "HumanFormatter"
+
+
+class TcpSequenceReassembler:
+    """Incrementally emit only contiguous, previously unseen TCP bytes.
+
+    Packet capture APIs expose TCP *segments*, not an application byte stream.
+    Segments can be retransmitted, overlap, or arrive out of order.  Feeding
+    every captured payload directly to ``StreamParser`` duplicates bytes on a
+    retransmission and can permanently desynchronise message framing.
+
+    This small reassembler is deliberately direction-local.  It tracks the
+    next sequence number, buffers future segments until a gap is filled, trims
+    overlap, and handles 32-bit sequence-number wraparound.  A capture that
+    starts in the middle of an existing connection still begins at the first
+    payload it sees; bytes sent before capture started cannot be reconstructed.
+    """
+
+    _SEQ_MOD = 1 << 32
+    _SEQ_HALF = 1 << 31
+
+    def __init__(self) -> None:
+        self.next_seq: int | None = None
+        self.pending: list[tuple[int, bytes]] = []
+        self.retransmitted_bytes = 0
+        self.out_of_order_segments = 0
+
+    def _unwrap(self, seq: int) -> int:
+        seq &= 0xFFFFFFFF
+        if self.next_seq is None:
+            return seq
+        base = self.next_seq & ~(self._SEQ_MOD - 1)
+        candidate = base | seq
+        if candidate - self.next_seq > self._SEQ_HALF:
+            candidate -= self._SEQ_MOD
+        elif self.next_seq - candidate > self._SEQ_HALF:
+            candidate += self._SEQ_MOD
+        return candidate
+
+    @property
+    def pending_bytes(self) -> int:
+        return sum(len(payload) for _seq, payload in self.pending)
+
+    def push(self, seq: int, payload: bytes) -> bytes:
+        if not payload:
+            return b""
+
+        absolute_seq = self._unwrap(seq)
+        if self.next_seq is None:
+            self.next_seq = absolute_seq
+
+        if absolute_seq > self.next_seq:
+            self.out_of_order_segments += 1
+            self.pending.append((absolute_seq, payload))
+            self.pending.sort(key=lambda item: item[0])
+            return b""
+
+        emitted = bytearray()
+        self._consume(absolute_seq, payload, emitted)
+
+        while self.pending and self.pending[0][0] <= self.next_seq:
+            pending_seq, pending_payload = self.pending.pop(0)
+            self._consume(pending_seq, pending_payload, emitted)
+
+        return bytes(emitted)
+
+    def _consume(self, seq: int, payload: bytes, emitted: bytearray) -> None:
+        assert self.next_seq is not None
+        overlap = max(0, self.next_seq - seq)
+        if overlap:
+            self.retransmitted_bytes += min(overlap, len(payload))
+        if overlap >= len(payload):
+            return
+        unseen = payload[overlap:]
+        emitted.extend(unseen)
+        self.next_seq += len(unseen)
 
 
 class StreamParser:
@@ -715,23 +793,38 @@ class StreamParser:
 
 
 class HumanFormatter:
-    def __init__(self, show_move_every: int, show_spawn: bool, jsonl: bool, raw_unknown: bool):
+    def __init__(
+        self,
+        show_move_every: int,
+        show_spawn: bool,
+        jsonl: bool,
+        raw_unknown: bool,
+        show_session_token: bool = False,
+    ):
         self.show_move_every = max(0, show_move_every)
         self.show_spawn = show_spawn
         self.jsonl = jsonl
         self.raw_unknown = raw_unknown
+        self.show_session_token = show_session_token
         self.move_count = 0
         self.batch_end_count = 0
 
     def format(self, msg: Message) -> str | None:
         if self.jsonl:
-            return json.dumps(asdict(msg), ensure_ascii=False)
+            record = asdict(msg)
+            if msg.kind == "session_token" and not self.show_session_token:
+                record["fields"]["token"] = "<redacted>"
+            return json.dumps(record, ensure_ascii=False)
 
         direction = msg.direction
         fields = msg.fields
         kind = msg.kind
         if kind == "session_token":
-            return f"{direction} session character={fields['character_id']} token={fields['token']}"
+            token = fields["token"] if self.show_session_token else "<redacted>"
+            return (
+                f"{direction} session character={fields['character_id']} "
+                f"token_len={fields['token_length']} token={token}"
+            )
         if kind == "initial_spawn_response":
             return f"{direction} initial spawn actor={fields['actor_id']} pos={fmt_pos(fields)}"
         if kind == "move":
@@ -926,6 +1019,22 @@ def list_interfaces(tshark: str) -> int:
     return subprocess.call([tshark, "-D"])
 
 
+def report_pending_tcp(connections, sink: LogSink) -> None:
+    for conn in connections:
+        for direction, reassembler in (("C->S", conn.c2s_tcp), ("S->C", conn.s2c_tcp)):
+            if reassembler.pending_bytes:
+                sink.write(
+                    f"[logger] warning connection #{conn.id} {direction}: "
+                    f"{len(reassembler.pending)} out-of-order segment(s), "
+                    f"{reassembler.pending_bytes} byte(s) still waiting for a TCP gap"
+                )
+            if reassembler.retransmitted_bytes:
+                sink.write(
+                    f"[logger] connection #{conn.id} {direction}: ignored "
+                    f"{reassembler.retransmitted_bytes} retransmitted/overlapping byte(s)"
+                )
+
+
 def run_logger(args: argparse.Namespace) -> int:
     tshark = find_tshark(args.tshark)
     if args.list_interfaces:
@@ -960,9 +1069,13 @@ def run_logger(args: argparse.Namespace) -> int:
         "tcp.dstport",
         "-e",
         "tcp.payload",
+        "-e",
+        "tcp.seq_raw",
+        "-e",
+        "tcp.stream",
     ]
 
-    connections: dict[tuple[str, int], ConnectionState] = {}
+    connections: dict[tuple[str, str, int], ConnectionState] = {}
     first_epoch = None
 
     with LogSink(log_path_for(args, "live")) as sink:
@@ -984,15 +1097,16 @@ def run_logger(args: argparse.Namespace) -> int:
             assert proc.stdout is not None
             for line in proc.stdout:
                 row = next(csv.reader([line]))
-                if len(row) < 6:
+                if len(row) < 8:
                     continue
-                epoch, src, sport, dst, dport, payload_hex = row[:6]
+                epoch, src, sport, dst, dport, payload_hex, seq_text, stream_id = row[:8]
                 if not payload_hex:
                     continue
                 try:
                     payload = bytes.fromhex(payload_hex.replace(":", ""))
                     sport_i = int(sport)
                     dport_i = int(dport)
+                    seq_i = int(seq_text)
                 except ValueError:
                     continue
                 if src == args.server_ip and sport_i == args.game_port:
@@ -1005,19 +1119,32 @@ def run_logger(args: argparse.Namespace) -> int:
                     direction = "C->S"
                 else:
                     continue
-                key = (client_ip, client_port)
+                key = (stream_id, client_ip, client_port)
                 if key not in connections:
                     conn = ConnectionState(
                         id=len(connections) + 1,
                         client_ip=client_ip,
                         client_port=client_port,
+                        stream_id=stream_id,
+                        c2s_tcp=TcpSequenceReassembler(),
+                        s2c_tcp=TcpSequenceReassembler(),
                         c2s=StreamParser("C->S"),
                         s2c=StreamParser("S->C"),
-                        formatter=HumanFormatter(args.show_move_every, args.show_spawn, args.jsonl, args.raw_unknown),
+                        formatter=HumanFormatter(
+                            args.show_move_every,
+                            args.show_spawn,
+                            args.jsonl,
+                            args.raw_unknown,
+                            args.show_session_token,
+                        ),
                     )
                     connections[key] = conn
-                    sink.write(f"[logger] connection #{conn.id}: {client_ip}:{client_port} <-> {args.server_ip}:{args.game_port}")
+                    sink.write(
+                        f"[logger] connection #{conn.id} tcp.stream={stream_id}: "
+                        f"{client_ip}:{client_port} <-> {args.server_ip}:{args.game_port}"
+                    )
                 conn = connections[key]
+                tcp_reassembler = conn.s2c_tcp if direction == "S->C" else conn.c2s_tcp
                 parser = conn.s2c if direction == "S->C" else conn.c2s
                 try:
                     epoch_f = float(epoch)
@@ -1025,7 +1152,8 @@ def run_logger(args: argparse.Namespace) -> int:
                     epoch_f = time.time()
                 if first_epoch is None:
                     first_epoch = epoch_f
-                for msg in parser.append(payload):
+                contiguous = tcp_reassembler.push(seq_i, payload)
+                for msg in parser.append(contiguous):
                     rendered = conn.formatter.format(msg)
                     if rendered is None:
                         continue
@@ -1040,6 +1168,7 @@ def run_logger(args: argparse.Namespace) -> int:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            report_pending_tcp(connections.values(), sink)
     return 0
 
 
@@ -1074,22 +1203,34 @@ def run_pcap_mode(args: argparse.Namespace) -> int:
                     id=len(connections) + 1,
                     client_ip=client_ip,
                     client_port=client_port,
+                    stream_id="pcap",
+                    c2s_tcp=TcpSequenceReassembler(),
+                    s2c_tcp=TcpSequenceReassembler(),
                     c2s=StreamParser("C->S"),
                     s2c=StreamParser("S->C"),
-                    formatter=HumanFormatter(args.show_move_every, args.show_spawn, args.jsonl, args.raw_unknown),
+                    formatter=HumanFormatter(
+                        args.show_move_every,
+                        args.show_spawn,
+                        args.jsonl,
+                        args.raw_unknown,
+                        args.show_session_token,
+                    ),
                 )
                 connections[key] = conn
                 sink.write(f"[logger] connection #{conn.id}: {client_ip}:{client_port} <-> {args.server_ip}:{args.game_port}")
             conn = connections[key]
+            tcp_reassembler = conn.s2c_tcp if direction == "S->C" else conn.c2s_tcp
             parser = conn.s2c if direction == "S->C" else conn.c2s
             ts = float(pkt.time)
             if first_ts is None:
                 first_ts = ts
-            for msg in parser.append(payload):
+            contiguous = tcp_reassembler.push(int(tcp.seq), payload)
+            for msg in parser.append(contiguous):
                 rendered = conn.formatter.format(msg)
                 if rendered is None:
                     continue
                 sink.write(f"[{ts - first_ts:8.3f}] {rendered}")
+        report_pending_tcp(connections.values(), sink)
     return 0
 
 
@@ -1105,6 +1246,11 @@ def main() -> int:
     parser.add_argument("--show-spawn", action="store_true", help="Print actor spawn events")
     parser.add_argument("--jsonl", action="store_true", help="Print raw parsed messages as JSON Lines")
     parser.add_argument("--raw-unknown", action="store_true", help="Include raw hex previews for unknown bytes")
+    parser.add_argument(
+        "--show-session-token",
+        action="store_true",
+        help="Print the reusable gameplay session token (unsafe; default is redacted)",
+    )
     parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR, help="Directory for default saved logs")
     parser.add_argument("--log-file", type=Path, default=None, help="Write terminal output to this file")
     parser.add_argument("--no-log-file", action="store_true", help="Do not save a local log file")

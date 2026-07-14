@@ -49,6 +49,9 @@ KNOWN_TAGS = {
 }
 
 
+REDACTED_SESSION_TOKEN = "<redacted>"
+
+
 S2C_EVENT_TAGS = {
     b"\x00\x00",
     b"#*",
@@ -298,23 +301,30 @@ def parse_vector16(data: bytes, off: int) -> list[int]:
     ]
 
 
-def parse_c2s(data: bytes) -> list[Message]:
+def parse_c2s(data: bytes, show_session_token: bool = False) -> list[Message]:
     messages: list[Message] = []
     off = 0
     if len(data) >= 6 and data[:2] not in KNOWN_TAGS:
         n = le16(data, 4)
         if 0 < n < 256 and 6 + n <= len(data):
             token = decode_ascii(data[6 : 6 + n])
-            messages.append(
-                make_message(
-                    "C->S",
-                    data,
-                    0,
-                    6 + n,
-                    "session_token",
-                    {"character_id": le32(data, 0), "token_length": n, "token": token},
-                )
+            message = make_message(
+                "C->S",
+                data,
+                0,
+                6 + n,
+                "session_token",
+                {
+                    "character_id": le32(data, 0),
+                    "token_length": n,
+                    "token": token if show_session_token else REDACTED_SESSION_TOKEN,
+                },
             )
+            if not show_session_token:
+                # Keep the preview valid hex and preserve its shape while
+                # replacing every credential byte with a zero mask.
+                message.hex_preview = (data[:6] + bytes(n))[:64].hex()
+            messages.append(message)
             off = 6 + n
 
     while off < len(data):
@@ -636,9 +646,17 @@ def summarize_messages(messages: list[Message]) -> dict:
     }
 
 
-def parse_capture(pcap_path: Path, server_ip: str, game_port: int | None) -> dict:
+def parse_capture(
+    pcap_path: Path,
+    server_ip: str,
+    game_port: int | None,
+    show_session_token: bool = False,
+) -> dict:
     port, streams = extract_streams(pcap_path, server_ip, game_port)
-    c2s_messages = parse_c2s(streams["C->S"].data)
+    c2s_messages = parse_c2s(
+        streams["C->S"].data,
+        show_session_token=show_session_token,
+    )
     s2c_messages = parse_s2c(streams["S->C"].data)
     return {
         "pcap": str(pcap_path),
@@ -725,9 +743,22 @@ def main() -> None:
     parser.add_argument("--game-port", type=int, default=None)
     parser.add_argument("--json-out", type=Path, required=True)
     parser.add_argument("--md-out", type=Path, required=True)
+    parser.add_argument(
+        "--show-session-token",
+        action="store_true",
+        help="UNSAFE: include the reusable gameplay session token in reports (default: redacted)",
+    )
     args = parser.parse_args()
 
-    results = [parse_capture(path, args.server_ip, args.game_port) for path in args.pcaps]
+    results = [
+        parse_capture(
+            path,
+            args.server_ip,
+            args.game_port,
+            show_session_token=args.show_session_token,
+        )
+        for path in args.pcaps
+    ]
     args.json_out.parent.mkdir(parents=True, exist_ok=True)
     args.md_out.parent.mkdir(parents=True, exist_ok=True)
     args.json_out.write_text(json.dumps(results, indent=2), encoding="utf-8")

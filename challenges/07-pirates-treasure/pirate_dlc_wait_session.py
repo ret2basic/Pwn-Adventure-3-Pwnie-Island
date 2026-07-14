@@ -2,9 +2,10 @@
 """Wait for a fresh LiveLogger session and prepare a Pirate DLC submit command.
 
 This helper is intentionally separate from ``live_gameplay_logger.py``. Start
-LiveLogger normally, then run this script against the same log file. By default
-it ignores old content and only reacts to a new session line appended after it
-starts, which avoids accidentally reusing stale tokens.
+LiveLogger with the explicit ``--show-session-token`` diagnostic opt-in and a
+private log, then run this script against that log. By default it ignores old
+content and only reacts to a new session line appended after it starts, which
+avoids accidentally reusing stale tokens. Never publish the token-bearing log.
 """
 
 from __future__ import annotations
@@ -24,7 +25,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_KEY = "VPREJ-EJQF3-81TBD-0LN6F-ZANAF"
 DEFAULT_LOG = REPO_ROOT / "logs" / "pirate-dlc-valid-key-01-livelogger.log"
 DEFAULT_SUBMIT_LOG_DIR = REPO_ROOT / "logs"
-SESSION_RE = re.compile(r"C->S session character=(?P<character>\d+) token=(?P<token>[0-9A-Za-z]+)")
+SESSION_RE = re.compile(
+    r"C->S session character=(?P<character>\d+) "
+    r"(?:token_len=\d+ )?token=(?P<token>[0-9A-Za-z]+|<redacted>)"
+)
 
 
 def shell_join(argv: list[str]) -> str:
@@ -62,7 +66,13 @@ def wait_for_session(path: Path, timeout: float, include_existing: bool, poll: f
             last_line = line.rstrip("\n")
             match = SESSION_RE.search(line)
             if match:
-                return int(match.group("character")), match.group("token"), last_line
+                token = match.group("token")
+                if token == "<redacted>":
+                    raise RuntimeError(
+                        "LiveLogger redacted the session token; restart it with the explicit "
+                        "--show-session-token diagnostic opt-in and keep that log private"
+                    )
+                return int(match.group("character")), token, last_line
         time.sleep(poll)
     raise TimeoutError(f"no fresh session line found in {path} within {timeout:.1f}s; last_line={last_line!r}")
 
@@ -97,12 +107,14 @@ def main() -> int:
         flush=True,
     )
     try:
-        character_id, token, line = wait_for_session(args.log_file, args.timeout, args.include_existing, args.poll)
-    except TimeoutError as exc:
+        character_id, token, _line = wait_for_session(args.log_file, args.timeout, args.include_existing, args.poll)
+    except (RuntimeError, TimeoutError) as exc:
         print(f"[wait] ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
-    print(f"[wait] session line: {line}", flush=True)
-    print(f"[wait] character={character_id} token_len={len(token)}", flush=True)
+    print(
+        f"[wait] session observed character={character_id} token_len={len(token)} token=<redacted>",
+        flush=True,
+    )
 
     submit_log = args.submit_log
     if submit_log is None:
@@ -113,10 +125,8 @@ def main() -> int:
     command = [
         sys.executable,
         str(submit_script),
-        "--character-id",
-        str(character_id),
-        "--token",
-        token,
+        "--from-log",
+        str(args.log_file),
         "--key",
         args.key,
         "--post-submit-seconds",

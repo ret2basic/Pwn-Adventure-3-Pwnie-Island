@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Gameplay proxy for synchronized client/server teleport experiments.
+"""LEGACY DIAGNOSTIC TOOL for synchronized teleport experiments.
 
-The companion client DLL handles the local visual teleport by calling
-``Actor::SetPosition`` inside the game process. This proxy handles the server
-side by watching the same chat command and rewriting subsequent C->S ``mv``
-movement packets to the requested position.
+The documented Egg Hunter route is DLL-only and does not require this proxy.
+This file preserves earlier offset-follow/use-rewrite experiments and the later
+Fire and Ice telemetry helpers. In the historical design, the companion DLL
+called ``Actor::SetPosition`` while this proxy watched the same chat command and
+rewrote subsequent C->S ``mv`` packets.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ MAX_EGG_PICK_SWEEP_CANDIDATES = 20
 DEFAULT_FOLLOW_ANCHOR_MAX_DISTANCE = 2500.0
 EGG_PICKUP_RADIUS = 1000.0
 INT32_MAX = 2_147_483_647
+INT32_MIN = -2_147_483_648
 MAGMAROK_MAX_HEALTH = 10_000
 MAGMAROK_HEAL_TRIGGER_HEALTH = 5_000
 MAGMAROK_SELF_HEAL_AMOUNT = 4_975
@@ -595,9 +597,11 @@ class S2CTelemetryObserver:
                 if self.magmarok_seen_overmax:
                     if self.magmarok_internal_est_health is None:
                         self.magmarok_internal_est_health = MAGMAROK_MAX_HEALTH
-                    self.magmarok_internal_est_health += self._fire_heal_amount_at(
+                    _expression, estimated_heal, conversion_overflow = self._fire_heal_conversion_at(
                         self.magmarok_internal_est_health
                     )
+                    if not conversion_overflow:
+                        self.magmarok_internal_est_health += estimated_heal
                     self.log.write(
                         f"fire-ice boss visible-cap actor={self.magmarok_actor_id} "
                         f"wire={signed_health} raw={raw_health} repeat={self.magmarok_visible_cap_repeats} "
@@ -607,7 +611,7 @@ class S2CTelemetryObserver:
                     self.log.write(
                         f"fire-ice boss repeated-max actor={self.magmarok_actor_id} "
                         f"wire={signed_health} raw={raw_health} repeat={self.magmarok_visible_cap_repeats} "
-                        "overflow-estimate=pending-overmax"
+                        "conversion-estimate=pending-overmax"
                     )
             return
 
@@ -668,10 +672,27 @@ class S2CTelemetryObserver:
             self._median_int(self.magmarok_fire_full_base_samples, MAGMAROK_DEFAULT_FULL_FIRE_HEAL),
         )
 
+    @staticmethod
+    def _float32(value: float) -> float:
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    def _fire_heal_conversion_at(self, health: int) -> tuple[float, int, bool]:
+        """Model the binary32 expression and 32-bit ``cvttss2si`` conversion."""
+
+        health_f = self._float32(max(0.0, float(health)))
+        ratio = self._float32(health_f / self._float32(float(MAGMAROK_MAX_HEALTH)))
+        cubic = self._float32(self._float32(ratio * ratio) * ratio)
+        expression = self._float32(
+            self._float32(cubic * self._float32(float(MAGMAROK_FIRE_DAMAGE)))
+            * self._float32(4.0)
+        )
+        if not math.isfinite(expression) or expression < INT32_MIN or expression >= 2_147_483_648:
+            return expression, INT32_MIN, True
+        return expression, int(expression), False
+
     def _fire_heal_amount_at(self, health: int) -> int:
-        ratio = max(0.0, float(health)) / MAGMAROK_MAX_HEALTH
-        heal = int((ratio**3) * MAGMAROK_FIRE_HEAL_SCALE)
-        return max(1, heal)
+        _expression, converted, _conversion_overflow = self._fire_heal_conversion_at(health)
+        return converted
 
     def _damage_hint(self, raw_health: int) -> str:
         damage = self._damage_estimate()
@@ -688,30 +709,32 @@ class S2CTelemetryObserver:
         if estimate is None:
             estimate = self.magmarok_wire_health
         if estimate is None:
-            return "overflow-estimate unavailable"
+            return "conversion-estimate unavailable"
         if not self.magmarok_seen_overmax and estimate <= MAGMAROK_MAX_HEALTH:
             return (
-                f"overflow-estimate pending-overmax int32_target={INT32_MAX + 1} "
-                f"fire_model=cubic damage={MAGMAROK_FIRE_DAMAGE} scale={MAGMAROK_FIRE_HEAL_SCALE}"
+                "conversion-estimate pending-overmax "
+                f"fire_model=float32-cubic-cvttss2si damage={MAGMAROK_FIRE_DAMAGE} "
+                f"scale={MAGMAROK_FIRE_HEAL_SCALE}"
             )
-        hits, final_est = self._estimate_fire_hits_to_wrap(estimate)
+        hits, pre_conversion_health, expression = self._estimate_fire_hits_to_conversion_overflow(estimate)
         return (
-            f"overflow-estimate est_health~={estimate} int32_target={INT32_MAX + 1} "
-            f"fire_model=cubic damage={MAGMAROK_FIRE_DAMAGE} scale={MAGMAROK_FIRE_HEAL_SCALE} "
-            f"fire_hits_to_int32_wrap~={hits} "
-            f"final_est_after_wrap_hit~={final_est}"
+            f"conversion-estimate est_health~={estimate} "
+            f"fire_model=float32-cubic-cvttss2si damage={MAGMAROK_FIRE_DAMAGE} "
+            f"scale={MAGMAROK_FIRE_HEAL_SCALE} "
+            f"fire_hits_to_cvttss2si_overflow~={hits} "
+            f"pre_conversion_health~={pre_conversion_health} heal_float32~={expression:.9g}"
         )
 
-    def _estimate_fire_hits_to_wrap(self, start_health: int) -> tuple[int, int]:
+    def _estimate_fire_hits_to_conversion_overflow(self, start_health: int) -> tuple[int, int, float]:
         health = max(0, start_health)
-        if health > INT32_MAX:
-            return 0, health
-
         hits = 0
-        while health <= INT32_MAX and hits < 10_000_000:
-            health += self._fire_heal_amount_at(health)
+        while hits < 10_000_000:
+            expression, converted, conversion_overflow = self._fire_heal_conversion_at(health)
             hits += 1
-        return hits, health
+            if conversion_overflow:
+                return hits, health, expression
+            health += converted
+        return hits, health, float("nan")
 
 
 S2CSpawnObserver = S2CTelemetryObserver

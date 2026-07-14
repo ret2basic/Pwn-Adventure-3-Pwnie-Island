@@ -44,3 +44,7 @@ if result == sat:
     print('bytes_le=' + state.to_bytes(4, 'little').hex())
     print('bits_lsb_first=' + ''.join('1' if bit else '0' for bit in bits))
     print(f'replay 0x{state:08x}')
+    s.add(Or([bit != BoolVal(value) for bit, value in zip(i, bits)]))
+    second_result = s.check()
+    print(f'second={second_result}')
+    print('unique=' + ('true' if second_result == unsat else 'false'))
